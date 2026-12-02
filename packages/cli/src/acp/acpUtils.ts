@@ -420,3 +420,78 @@ export function buildAvailableModels(
     currentModelId: preferredModel,
   };
 }
+
+/** Key under which Gemini CLI publishes its own ACP `_meta` fields. */
+export const GEMINI_ACP_META_KEY = 'geminicli.com';
+
+/**
+ * Extension method that steers a running prompt turn. This is the
+ * `_session/steering` contract shared with other ACP agents.
+ */
+export const STEER_METHOD = '_session/steering';
+
+export const STEERING_MAX_PENDING = 20;
+export const STEERING_MAX_CHARS = 8000;
+
+export const SteerRequestSchema = z.object({
+  sessionId: z.string().min(1),
+  prompt: z
+    .array(z.object({ type: z.literal('text'), text: z.string() }))
+    .min(1),
+  _meta: z
+    .object({
+      steering: z
+        .object({ idleBehavior: z.literal('promptRequired').optional() })
+        .passthrough()
+        .optional(),
+    })
+    .passthrough()
+    .nullish(),
+});
+
+export type SteerRequest = z.infer<typeof SteerRequestSchema>;
+
+export type SteerResponse =
+  | {
+      outcome: 'injected';
+      _meta: {
+        [GEMINI_ACP_META_KEY]: { steerId: string; pending: number };
+      };
+    }
+  | { outcome: 'startedNewTurn' }
+  | { outcome: 'promptRequired'; reason: 'noRunningTurn' };
+
+/** Top-level `_meta` of the `initialize` response that advertises steering. */
+export function buildSteeringCapability() {
+  return { steering: { supported: true } };
+}
+
+export function steeringMeta(
+  state: 'delivered' | 'undelivered',
+  steerId?: string,
+) {
+  return {
+    [GEMINI_ACP_META_KEY]: {
+      steering: steerId ? { steerId, state } : { state },
+    },
+  };
+}
+
+const STEERING_HINT_PREFIX = 'User steering update:\n<user_input>\n';
+const STEERING_HINT_SUFFIX = '\n</user_input>';
+
+/**
+ * Extracts the user's own words from text built by
+ * `buildUserSteeringHintPrompt`, or returns null if the text is not steering.
+ */
+export function parseSteeringHint(text: string): string | null {
+  if (!text.startsWith(STEERING_HINT_PREFIX)) {
+    return null;
+  }
+  const end = text.indexOf(STEERING_HINT_SUFFIX, STEERING_HINT_PREFIX.length);
+  if (end === -1) {
+    return null;
+  }
+  const hint = text.slice(STEERING_HINT_PREFIX.length, end).trim();
+  return hint.length > 0 ? hint : null;
+}

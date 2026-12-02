@@ -147,6 +147,8 @@ describe('GeminiAgent - RPC Dispatcher', () => {
     expect(response.agentCapabilities?.sessionCapabilities).toEqual({
       close: {},
     });
+    expect(response._meta).toEqual({ steering: { supported: true } });
+    expect(response.agentCapabilities?._meta).toBeUndefined();
   });
 
   it('should authenticate correctly', async () => {
@@ -368,5 +370,79 @@ describe('GeminiAgent - RPC Dispatcher', () => {
       sessionId: 'test-session-id',
     });
     expect(result).toEqual({});
+  });
+
+  it('should route the steer extension method to the session', async () => {
+    const mockSession = {
+      steer: vi.fn().mockReturnValue({ outcome: 'injected' }),
+    };
+    (
+      agent as unknown as { sessionManager: { getSession: Mock } }
+    ).sessionManager = {
+      getSession: vi.fn().mockReturnValue(mockSession),
+    };
+
+    const params = {
+      sessionId: 'test-session-id',
+      prompt: [
+        { type: 'text', text: 'Use the Logger class' },
+        { type: 'text', text: 'and keep it short' },
+      ],
+      _meta: { steering: { idleBehavior: 'promptRequired' } },
+    };
+    const result = await agent.extMethod('_session/steering', params);
+
+    expect(mockSession.steer).toHaveBeenCalledWith(params);
+    expect(result).toEqual({ outcome: 'injected' });
+  });
+
+  it.each([
+    [
+      'non-text content',
+      { prompt: [{ type: 'image', data: 'abc', mimeType: 'image/png' }] },
+    ],
+    ['an empty prompt', { prompt: [] }],
+    ['the old content field', { content: [{ type: 'text', text: 'hi' }] }],
+    [
+      'an unknown idleBehavior',
+      {
+        prompt: [{ type: 'text', text: 'hi' }],
+        _meta: { steering: { idleBehavior: 'queue' } },
+      },
+    ],
+  ])('should reject steer params with %s', async (_name, params) => {
+    await expect(
+      agent.extMethod('_session/steering', {
+        sessionId: 'test-session-id',
+        ...params,
+      }),
+    ).rejects.toMatchObject({ code: -32602 });
+  });
+
+  it('should reject steering for an unknown session', async () => {
+    (
+      agent as unknown as { sessionManager: { getSession: Mock } }
+    ).sessionManager = {
+      getSession: vi.fn().mockReturnValue(undefined),
+    };
+
+    await expect(
+      agent.extMethod('_session/steering', {
+        sessionId: 'unknown',
+        prompt: [{ type: 'text', text: 'hi' }],
+      }),
+    ).rejects.toMatchObject({ code: -32602 });
+  });
+
+  it('should return method not found for unknown extension methods', async () => {
+    await expect(agent.extMethod('_other/thing', {})).rejects.toMatchObject({
+      code: -32601,
+    });
+  });
+
+  it('should ignore unknown extension notifications', async () => {
+    await expect(
+      agent.extNotification('_other/thing', {}),
+    ).resolves.toBeUndefined();
   });
 });

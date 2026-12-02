@@ -41,6 +41,7 @@ import {
   resolveAtCommandPath,
   type ResolvedAtCommandPath,
   tokenLimit,
+  buildUserSteeringHintPrompt,
 } from '@google/gemini-cli-core';
 import * as acp from '@agentclientprotocol/sdk';
 import type { Part, FunctionCall } from '@google/genai';
@@ -55,6 +56,13 @@ import {
   toAcpToolKind,
   buildAvailableModes,
   RequestPermissionResponseSchema,
+  GEMINI_ACP_META_KEY,
+  STEERING_MAX_CHARS,
+  STEERING_MAX_PENDING,
+  parseSteeringHint,
+  steeringMeta,
+  type SteerRequest,
+  type SteerResponse,
 } from './acpUtils.js';
 import { z } from 'zod';
 import { getAcpErrorMessage } from './acpErrors.js';
@@ -64,8 +72,25 @@ const StructuredErrorSchema = z.object({
   message: z.string().optional(),
 });
 
+interface SteeringItem {
+  id: string;
+  text: string;
+}
+
+/** Steering queued for one `session/prompt` call. */
+interface SteeringTurn {
+  signal: AbortSignal;
+  /** True until the model loop can no longer deliver queued steering. */
+  accepting: boolean;
+  queue: SteeringItem[];
+}
+
 export class Session {
   private pendingPrompt: AbortController | null = null;
+  private steeringTurn: SteeringTurn | null = null;
+  private steerCounter = 0;
+  /** Settles when the current `prompt()` call ends; null when idle. */
+  private promptDone: Promise<void> | null = null;
   private commandHandler = new CommandHandler();
   private callIdCounter = 0;
   private readonly disposeController = new AbortController();
@@ -271,7 +296,15 @@ export class Session {
       const contentString = partListUnionToString(msg.content);
 
       if (msg.type === 'user') {
-        if (contentString.trim()) {
+        const hint = parseSteeringHint(contentString);
+        if (hint) {
+          // Replay steering as the user's own words, not the wrapped prompt.
+          await this.sendUpdate({
+            sessionUpdate: 'user_message_chunk',
+            content: { type: 'text', text: hint },
+            _meta: steeringMeta('delivered'),
+          });
+        } else if (contentString.trim()) {
           await this.sendUpdate({
             sessionUpdate: 'user_message_chunk',
             content: { type: 'text', text: contentString },
@@ -336,11 +369,186 @@ export class Session {
     }
   }
 
+  /**
+   * Handles `_session/steering`. While a turn runs, the message is queued and
+   * added to the next model request (`injected`). With no turn running, the
+   * message starts a new turn (`startedNewTurn`), or is handed back to the
+   * client when it asked for `idleBehavior: "promptRequired"`.
+   */
+  steer(request: SteerRequest): SteerResponse {
+    const text = request.prompt
+      .map((block) => block.text)
+      .join('\n')
+      .trim();
+    if (!text) {
+      throw new acp.RequestError(-32602, 'Steering text is empty');
+    }
+
+    const turn = this.steeringTurn;
+    if (!turn || !turn.accepting || turn.signal.aborted) {
+      if (request._meta?.steering?.idleBehavior === 'promptRequired') {
+        return { outcome: 'promptRequired', reason: 'noRunningTurn' };
+      }
+      this.#startSteeredTurn(request);
+      return { outcome: 'startedNewTurn' };
+    }
+
+    if (text.startsWith('/') || text.startsWith('$')) {
+      throw new acp.RequestError(
+        -32602,
+        'Commands cannot be sent as steering; send them as a prompt',
+      );
+    }
+    if (text.length > STEERING_MAX_CHARS) {
+      throw new acp.RequestError(
+        -32602,
+        `Steering text exceeds ${STEERING_MAX_CHARS} characters`,
+      );
+    }
+    if (turn.queue.length >= STEERING_MAX_PENDING) {
+      throw new acp.RequestError(
+        -32602,
+        `Too many pending steering messages (max ${STEERING_MAX_PENDING})`,
+      );
+    }
+
+    const steerId = `st_${++this.steerCounter}`;
+    turn.queue.push({ id: steerId, text });
+    // Lets running subagents see the message too, as in the terminal UI.
+    // This is a no-op unless experimental.modelSteering is on.
+    this.context.config.injectionService.addInjection(text, 'user_steering');
+    return {
+      outcome: 'injected',
+      _meta: {
+        [GEMINI_ACP_META_KEY]: { steerId, pending: turn.queue.length },
+      },
+    };
+  }
+
+  /**
+   * Runs a steering message as a new turn once the current one (if it is
+   * still finishing) has ended. Its output streams as session updates; there
+   * is no `session/prompt` response to return it in.
+   */
+  #startSteeredTurn(request: SteerRequest): void {
+    const run = () =>
+      this.prompt({
+        sessionId: request.sessionId,
+        prompt: request.prompt,
+      }).then(
+        () => undefined,
+        (error: unknown) => {
+          debugLogger.warn(`Steered turn failed: ${getAcpErrorMessage(error)}`);
+        },
+      );
+    if (!this.promptDone) {
+      // Starts synchronously, so a steer that follows is injected into it.
+      void run();
+      return;
+    }
+    this.promptDone = this.promptDone.then(run);
+  }
+
   async prompt(params: acp.PromptRequest): Promise<acp.PromptResponse> {
     this.pendingPrompt?.abort();
     const pendingSend = new AbortController();
     this.pendingPrompt = pendingSend;
 
+    const steering: SteeringTurn = {
+      signal: pendingSend.signal,
+      accepting: true,
+      queue: [],
+    };
+    this.steeringTurn = steering;
+    let markDone!: () => void;
+    const done = new Promise<void>((resolve) => {
+      markDone = resolve;
+    });
+    this.promptDone = done;
+    try {
+      return await this.#promptWithSteering(params, pendingSend, steering);
+    } finally {
+      if (this.promptDone === done) {
+        this.promptDone = null;
+      }
+      markDone();
+    }
+  }
+
+  async #promptWithSteering(
+    params: acp.PromptRequest,
+    pendingSend: AbortController,
+    steering: SteeringTurn,
+  ): Promise<acp.PromptResponse> {
+    let response: acp.PromptResponse;
+    try {
+      response = await this.#runPrompt(params, pendingSend, steering);
+    } catch (error) {
+      const undelivered = this.#endSteeringTurn(steering);
+      for (const item of undelivered) {
+        try {
+          await this.sendUpdate({
+            sessionUpdate: 'user_message_chunk',
+            content: { type: 'text', text: item.text },
+            _meta: steeringMeta('undelivered', item.id),
+          });
+        } catch (sendError) {
+          debugLogger.warn(
+            `Failed to report undelivered steering: ${sendError}`,
+          );
+        }
+      }
+      throw error;
+    }
+
+    const undelivered = this.#endSteeringTurn(steering);
+    if (undelivered.length === 0) {
+      return response;
+    }
+    return {
+      ...response,
+      _meta: {
+        ...response._meta,
+        [GEMINI_ACP_META_KEY]: {
+          undeliveredSteering: undelivered.map(({ id, text }) => ({
+            steerId: id,
+            text,
+          })),
+        },
+      },
+    };
+  }
+
+  #endSteeringTurn(steering: SteeringTurn): SteeringItem[] {
+    steering.accepting = false;
+    if (this.steeringTurn === steering) {
+      this.steeringTurn = null;
+    }
+    return steering.queue.splice(0);
+  }
+
+  /**
+   * Confirms delivery to the client and returns the text part to add to the
+   * next model request.
+   */
+  async #deliverSteering(items: SteeringItem[]): Promise<Part> {
+    for (const item of items) {
+      await this.sendUpdate({
+        sessionUpdate: 'user_message_chunk',
+        content: { type: 'text', text: item.text },
+        _meta: steeringMeta('delivered', item.id),
+      });
+    }
+    // Same wrapping the terminal UI uses for hints sent after tool calls.
+    const hintText = items.map((item) => item.text).join('\n');
+    return { text: buildUserSteeringHintPrompt(hintText) };
+  }
+
+  async #runPrompt(
+    params: acp.PromptRequest,
+    pendingSend: AbortController,
+    steering: SteeringTurn,
+  ): Promise<acp.PromptResponse> {
     await this.context.config.waitForMcpInit();
     if (pendingSend.signal.aborted) {
       return { stopReason: 'cancelled' };
@@ -458,6 +666,15 @@ export class Session {
 
       if (pendingSend.signal.aborted) {
         return { stopReason: 'cancelled' };
+      }
+
+      const pendingSteering = steering.queue.splice(0);
+      if (pendingSteering.length > 0) {
+        // Steering goes in front of the tool results, as in the terminal UI.
+        currentParts = [
+          await this.#deliverSteering(pendingSteering),
+          ...currentParts,
+        ];
       }
 
       const toolCallRequests: ToolCallRequestInfo[] = [];
@@ -649,7 +866,14 @@ export class Session {
       }
 
       if (toolCallRequests.length === 0) {
-        break;
+        // The model is done, but the user steered meanwhile: send the steering
+        // as one more request in this turn instead of ending it.
+        if (steering.queue.length === 0 || pendingSend.signal.aborted) {
+          steering.accepting = false;
+          break;
+        }
+        currentParts = [];
+        continue;
       }
 
       const toolResponseParts: Part[] = [];

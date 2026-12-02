@@ -99,6 +99,69 @@ to control Gemini CLI.
   example, to `auto-approve`).
 - `unstable_setSessionModel`: Changes the model for the current session.
 
+### Steering a running turn
+
+A client can add a user message to a running `session/prompt` turn without
+cancelling it, like [model steering](./model-steering.md) in the terminal.
+Gemini CLI implements the `_session/steering`
+[extension](https://agentclientprotocol.com/protocol/extensibility) that other
+ACP agents also support, so a client can use the same code for all of them. A
+client that doesn't use it needs no changes.
+
+The `initialize` response advertises steering in its top-level `_meta`:
+
+```json
+{ "_meta": { "steering": { "supported": true } } }
+```
+
+To steer, send a `_session/steering` request:
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 7,
+  "method": "_session/steering",
+  "params": {
+    "sessionId": "…",
+    "prompt": [{ "type": "text", "text": "Use the existing Logger class." }],
+    "_meta": { "steering": { "idleBehavior": "promptRequired" } }
+  }
+}
+```
+
+`_meta` is optional. The result has one of the following `outcome` values:
+
+- `injected`: a turn is running and the message was queued for it. The result
+  also has `_meta["geminicli.com"] = { "steerId": "st_1", "pending": 1 }`.
+- `startedNewTurn`: no turn was running, so the message started a new one, as if
+  it were sent with `session/prompt`. Its output arrives as `session/update`
+  notifications. If the previous turn was still finishing, the new turn starts
+  after it ends.
+- `promptRequired` (with `reason: "noRunningTurn"`): no turn was running and the
+  request set `idleBehavior: "promptRequired"`. Nothing was stored; send the
+  message with `session/prompt`.
+
+Gemini CLI adds queued messages to the next request to the model: in front of
+the results of the tool calls that are running, or as one more request if the
+model was about to finish. A running tool is not interrupted; use
+`session/cancel` for that. When a message is added, Gemini CLI sends a
+`user_message_chunk` update with the user's text and
+`_meta["geminicli.com"].steering = { "steerId": "st_1", "state": "delivered" }`.
+
+If the turn ends before a queued message reaches the model (for example, it is
+cancelled, a new `session/prompt` replaces it, or it hits the turn limit), the
+`session/prompt` response lists the message in
+`_meta["geminicli.com"].undeliveredSteering` as `[{ "steerId", "text" }]`. If
+the turn fails with an error, each undelivered message is instead sent as a
+`user_message_chunk` update with `state: "undelivered"` before the error. The
+client can put these messages back in its input box.
+
+The request fails with `-32602` for an unknown session, a non-text content
+block, or empty text. While a turn runs, it also fails with `-32602` for text
+over 8,000 characters, more than 20 queued messages, or text that starts with
+`/` or `$` (send commands as a prompt). Versions of Gemini CLI without steering
+answer `-32601`.
+
 ### File system proxy
 
 ACP includes a proxied file system service. This means that when the agent needs
